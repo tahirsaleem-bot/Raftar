@@ -115,8 +115,10 @@ async function readLcd(buf, opts = {}) {
   }
   const { comps: ac } = components(amber, W, H);
   ac.sort((a, b) => b.n - a.n);
-  const lcd = ac[0];
-  if (!lcd || lcd.n < W * H * 0.004) return { ok: false, reason: 'no amber LCD in the photo' };
+  // pick > 0: the next-biggest amber patch (26 Nov Scheme 3: a beige dash panel outsized the small LCD)
+  const big = ac.filter(c => c.n >= W * H * 0.004);
+  const lcd = big[opts.stage2 ? 0 : (opts.pick || 0)];
+  if (!lcd) return { ok: false, reason: opts.pick && !opts.stage2 ? 'no other amber patch' : 'no amber LCD in the photo' };
 
   // Stage 1 only locates the LCD; re-read it from the full-resolution photo,
   // scaled so the digits are big enough to resolve individual segments.
@@ -472,24 +474,38 @@ const CONTRAST = [[0.8, 0.72], [0.88, 0.8], [0.9, 0.84], [0.93, 0.88]];
 // band is tried only after the normal one fails: widening it outright lost a
 // good "142.4" on 120 live photos.
 const HUE_MAX = [55, 62];
-async function readAt(buf, integer, weak, strong, hueMax) {
-  const a = await readLcd(buf, { target: 900, integer, weak, strong, hueMax });
-  if (!a.ok) return a;
-  for (const target of [650, 1200]) {
-    const b = await readLcd(buf, { target, integer, weak, strong, hueMax });
-    if (b.ok && b.text === a.text) return { ok: true, km: parseFloat(a.text), text: a.text };
+// Scales: 900 first, confirmed by 650 or 1200. Close-set digits can merge at the big scales
+// (26 Nov Misrial "0.0": read at 500-750, one blob from 800 up), so when 900 fails a 650 read
+// confirmed by 550 also counts. Either way two scales must agree.
+async function readAt(buf, integer, weak, strong, hueMax, pick) {
+  const at = target => readLcd(buf, { target, integer, weak, strong, hueMax, pick });
+  const a = await at(900);
+  if (a.ok) {
+    for (const target of [650, 1200]) {
+      const b = await at(target);
+      if (b.ok && b.text === a.text) return { ok: true, km: parseFloat(a.text), text: a.text };
+    }
+    return { ok: false, reason: `"${a.text}" was not confirmed by a second pass`, text: a.text };
   }
-  return { ok: false, reason: `"${a.text}" was not confirmed by a second pass`, text: a.text };
+  if (/no amber LCD|no other amber/.test(a.reason || '')) return a;
+  const c = await at(650);
+  if (c.ok) {
+    const d = await at(550);
+    if (d.ok && d.text === c.text) return { ok: true, km: parseFloat(c.text), text: c.text };
+  }
+  return a;
 }
 async function readMeter(buf, opts = {}) {
   const integer = !!opts.integer;
   let first;
-  for (const hueMax of HUE_MAX) {
-    for (const [weak, strong] of CONTRAST) {
-      const r = await readAt(buf, integer, weak, strong, hueMax);
-      if (r.ok) return r;
-      if (!first) first = r; // the normal-contrast reason is the most useful one to log
-      if (/no amber LCD/.test(r.reason)) break; // no LCD at all: nothing to retry
+  for (const pick of [0, 1]) {
+    for (const hueMax of HUE_MAX) {
+      for (const [weak, strong] of CONTRAST) {
+        const r = await readAt(buf, integer, weak, strong, hueMax, pick);
+        if (r.ok) return r;
+        if (!first) first = r; // the normal-contrast reason is the most useful one to log
+        if (/no amber LCD|no other amber/.test(r.reason)) break; // no such patch: nothing to retry
+      }
     }
   }
   return first;
